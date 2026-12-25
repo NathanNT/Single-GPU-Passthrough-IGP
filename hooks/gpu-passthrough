@@ -1,0 +1,7 @@
+#!/bin/bash
+# Installed in /etc/libvirt/hooks/qemu.d/. libvirt runs it for every VM event.
+# shellcheck disable=SC1091 # these files exist once installed
+set -uo pipefail
+source /usr/local/lib/gpu-passthrough/lib/common.sh
+source /usr/local/lib/gpu-passthrough/lib/runtime.sh
+hook_main "${1:-}" "${2:-}" "${3:-}"

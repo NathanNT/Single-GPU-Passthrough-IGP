@@ -1,0 +1,343 @@
+#!/bin/bash
+# Give a graphics card to a VM while Linux stays on the integrated graphics.
+set -euo pipefail
+
+SOURCE_DIR=$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")
+# shellcheck source=lib/common.sh
+source "$SOURCE_DIR/lib/common.sh"
+# shellcheck source=lib/runtime.sh
+source "$SOURCE_DIR/lib/runtime.sh"
+# shellcheck source=lib/host.sh
+source "$SOURCE_DIR/lib/host.sh"
+
+VIRSH=(virsh -c qemu:///system)
+ASSUME_YES=no
+IOMMU_ARGS=(intel_iommu=on iommu=pt)
+
+usage() {
+    cat <<'TEXT'
+Usage: sudo gpu-passthrough <command>
+
+  setup       Detect the hardware, show the plan, then prepare this PC
+  create-vm   Create a Windows VM:      create-vm <name> <windows.iso> [--disk GB]
+  attach      Give the GPU to a VM:     attach [vm]
+  detach      Take the GPU back:        detach [vm]
+  input       Share keyboard and mouse: input [vm]   (both Ctrl keys switch sides)
+  status      Check that everything is ready
+  uninstall   Undo what setup did (packages and VMs are kept)
+
+Options for setup:
+  --mode reserved   The GPU is always kept for VMs. Simplest and most reliable (default)
+  --mode shared     Linux uses the GPU too. Starting the VM closes your desktop session
+  --gpu ADDRESS     Choose the card, e.g. 0000:03:00.0
+  --no-packages     Do not install QEMU and libvirt
+  --dry-run         Show the plan and stop
+  --yes             Do not ask questions
+TEXT
+}
+
+require_root() { (( EUID == 0 )) || die "run this command with sudo."; }
+
+confirm() {
+    local answer
+    [[ $ASSUME_YES == yes ]] && return 0
+    read -rp "$1 [y/N] " answer || return 1
+    [[ $answer == [yYoO]* ]]
+}
+
+# choose "question" item... -> prints the chosen item
+choose() {
+    local question=$1 answer i
+    shift
+    (( $# == 1 )) && { printf '%s\n' "$1"; return; }
+    [[ $ASSUME_YES == yes ]] && die "several choices, name one on the command line: $*"
+    for (( i = 1; i <= $#; i++ )); do printf '  %d) %s\n' "$i" "${!i}" >&2; done
+    read -rp "$question [1-$#] " answer || die "no answer."
+    if ! [[ $answer =~ ^[1-9][0-9]?$ ]] || (( answer > $# )); then die "not a valid choice."; fi
+    printf '%s\n' "${!answer}"
+}
+
+# --- setup ----------------------------------------------------------------------------------
+
+choose_gpu() {
+    local gpu
+    local -a cards=() labels=()
+    if [[ -n $GPU ]]; then
+        is_gpu "$GPU" || die "$GPU is not a graphics card. See: lspci -D | grep -E 'VGA|3D|Display'"
+        is_integrated "$GPU" && die "$GPU is the integrated GPU. Linux needs it."
+        return 0
+    fi
+    for gpu in $(list_gpus); do
+        is_integrated "$gpu" && continue
+        cards+=("$gpu")
+        labels+=("$gpu $(pci_label "$gpu")")
+    done
+    (( ${#cards[@]} )) || die "no graphics card found besides the integrated GPU."
+    gpu=$(choose "Which card goes to the VM?" "${labels[@]}") || exit 1
+    GPU=${gpu%% *}
+}
+
+cpu_vendor() { awk -F': ' '/^vendor_id/ {print $2; exit}' "$PROC/cpuinfo"; }
+
+show_plan() {
+    local fn gpu
+    printf '\nCard for the VM\n'
+    for fn in $(slot_functions "$GPU"); do info "$fn $(pci_label "$fn")"; done
+    printf 'Left for Linux\n'
+    for gpu in $(host_gpus "$GPU"); do info "$gpu $(pci_label "$gpu")"; done
+    [[ -n $(host_gpus "$GPU") ]] || info "nothing: the screen is black for Linux while the VM runs"
+    printf 'Changes\n'
+    [[ $INSTALL_PACKAGES == yes ]] && info "install QEMU, libvirt and virt-manager"
+    if ! iommu_ready; then
+        info "turn on the IOMMU, then ask you to reboot and run setup again"
+        return 0
+    fi
+    info "install a libvirt hook that only acts on VMs using this card"
+    if [[ $MODE == reserved ]]; then
+        info "reserve the card for VMs at every boot (initramfs rebuilt, reboot needed)"
+    else
+        info "move the card to the VM when it starts and back when it stops"
+        info "starting the VM CLOSES YOUR DESKTOP SESSION: save your work first"
+    fi
+    [[ -z $(legacy_files) ]] || info "move the hooks of the old version to $STATE_DIR/old-version"
+}
+
+show_warnings() {
+    local gpu monitor=no
+    [[ -n $(host_gpus "$GPU") ]] || return 0
+    if [[ $(pci_attr "$GPU" boot_vga) == 1 ]]; then
+        warn "the PC starts on this card. In the BIOS, set the integrated graphics as primary display."
+    fi
+    for gpu in $(host_gpus "$GPU"); do has_monitor "$gpu" && monitor=yes; done
+    [[ $monitor == yes ]] ||
+        warn "no monitor detected on the integrated graphics. Plug one into the motherboard before rebooting."
+}
+
+check_host() {
+    local list
+    grep -qE '^flags.* (vmx|svm)( |$)' "$PROC/cpuinfo" ||
+        die "CPU virtualization is off. Enable VT-x or SVM in the BIOS."
+    if [[ $MODE == reserved ]]; then
+        [[ -n $(host_gpus "$GPU") ]] ||
+            die "this is the only GPU, Linux would have no display. Enable the integrated graphics in the BIOS, or use --mode shared."
+        list=$(id_conflicts "$GPU")
+        [[ -z $list ]] ||
+            die "another device has the same ID and would be reserved too: $(tr '\n' ' ' <<<"$list"). Use --mode shared."
+        [[ $(detect_initramfs) != unknown ]] || die "unknown initramfs tool. Use --mode shared."
+    fi
+    if ! iommu_ready; then
+        # Intel needs a kernel argument. AMD turns it on by itself when the BIOS allows it.
+        if [[ $(cpu_vendor) != GenuineIntel ]] || grep -qwF intel_iommu=on "$PROC/cmdline"; then
+            die "the IOMMU is off. Enable VT-d (Intel) or IOMMU (AMD) in the BIOS, then run setup again."
+        fi
+        [[ $(detect_bootloader) != unknown ]] ||
+            die "unknown bootloader. Add these kernel arguments yourself, reboot, then run setup again: ${IOMMU_ARGS[*]}"
+        return 0
+    fi
+    list=$(group_conflicts "$GPU")
+    [[ -z $list ]] ||
+        die "the card shares its IOMMU group with other devices: $(tr '\n' ' ' <<<"$list"). Try another PCIe slot or a BIOS update."
+}
+
+cmd_setup() {
+    local wanted_gpu="" wanted_mode="" dry_run=no
+    INSTALL_PACKAGES=yes
+    while (( $# )); do
+        case $1 in
+            --gpu)  wanted_gpu=${2:?--gpu needs an address}; shift ;;
+            --mode) wanted_mode=${2:?--mode needs reserved or shared}; shift ;;
+            --no-packages) INSTALL_PACKAGES=no ;;
+            --dry-run) dry_run=yes ;;
+            --yes) ASSUME_YES=yes ;;
+            *) usage; die "unknown option: $1" ;;
+        esac
+        shift
+    done
+    [[ $dry_run == yes ]] || require_root
+    [[ $wanted_mode == @(|reserved|shared) ]] || die "--mode is either reserved or shared."
+
+    load_config || true
+    if [[ -e $RUN_DIR/vm ]]; then die "stop the VM $(cat "$RUN_DIR/vm") first."; fi
+    [[ -z $wanted_gpu ]] || GPU=$wanted_gpu
+    choose_gpu
+    MODE=${wanted_mode:-${MODE:-reserved}}
+
+    check_host
+    show_plan
+    show_warnings
+    [[ $dry_run == no ]] || return 0
+    printf '\n'
+    confirm "Continue?" || die "nothing was changed."
+
+    if [[ $INSTALL_PACKAGES == yes ]]; then install_packages; fi
+    save_config
+    install_files
+    if ! iommu_ready; then
+        add_kernel_args "${IOMMU_ARGS[@]}"
+        printf '\nReboot, then run: sudo gpu-passthrough setup\n'
+        return 0
+    fi
+    retire_legacy_files
+    allow_user
+    start_libvirt
+    if [[ $MODE == reserved ]]; then
+        reserve_gpu
+        printf '\nReboot, then run: sudo gpu-passthrough status\n'
+    else
+        unreserve_gpu
+        printf '\nReady. Next: sudo gpu-passthrough attach\n'
+    fi
+}
+
+# --- VMs ------------------------------------------------------------------------------------
+
+require_config() { load_config || die "run 'sudo gpu-passthrough setup' first."; }
+
+# Sets VM from the argument, or asks.
+choose_vm() {
+    local -a vms
+    if [[ -n ${1:-} ]]; then
+        VM=$1
+        "${VIRSH[@]}" dominfo "$VM" >/dev/null 2>&1 || die "there is no VM named $VM."
+        return
+    fi
+    mapfile -t vms < <("${VIRSH[@]}" list --all --name | sed '/^$/d')
+    (( ${#vms[@]} )) || die "no VM found. Create one with virt-manager or 'gpu-passthrough create-vm'."
+    VM=$(choose "Which VM?" "${vms[@]}") || exit 1
+}
+
+has_device() { "${VIRSH[@]}" dumpxml --inactive "$VM" | grep -F "$(libvirt_address "$1")" >/dev/null; }
+
+hostdev_xml() {
+    printf "<hostdev mode='subsystem' type='pci' managed='no'><source>%s</source></hostdev>\n" "$(libvirt_address "$1")"
+}
+
+# change_device attach|detach "xml"
+change_device() {
+    local file status=0
+    file=$(mktemp)
+    printf '%s\n' "$2" >"$file"
+    "${VIRSH[@]}" "$1-device" "$VM" "$file" --config >/dev/null || status=$?
+    rm -f "$file"
+    return "$status"
+}
+
+cmd_attach() {
+    local fn
+    require_root; require_config; choose_vm "${1:-}"
+    for fn in $(slot_functions "$GPU"); do
+        has_device "$fn" || change_device attach "$(hostdev_xml "$fn")"
+        ok "$fn is given to $VM"
+    done
+    printf '\nThis applies the next time %s starts.\n' "$VM"
+    [[ $MODE == reserved ]] || warn "starting $VM closes your desktop session. Save your work first."
+}
+
+cmd_detach() {
+    local fn
+    require_root; require_config; choose_vm "${1:-}"
+    for fn in $(slot_functions "$GPU"); do
+        if has_device "$fn"; then change_device detach "$(hostdev_xml "$fn")"; fi
+        ok "$fn is no longer given to $VM"
+    done
+}
+
+cmd_input() {
+    local keyboard mouse
+    local -a found
+    require_root; choose_vm "${1:-}"
+    mapfile -t found < <(compgen -G "$ROOT/dev/input/by-id/*-event-kbd")
+    (( ${#found[@]} )) || die "no USB keyboard found."
+    keyboard=$(choose "Which keyboard?" "${found[@]}") || exit 1
+    mapfile -t found < <(compgen -G "$ROOT/dev/input/by-id/*-event-mouse")
+    (( ${#found[@]} )) || die "no USB mouse found."
+    mouse=$(choose "Which mouse?" "${found[@]}") || exit 1
+    "${VIRSH[@]}" dumpxml --inactive "$VM" | grep -F "type='evdev'" >/dev/null &&
+        die "$VM already shares a keyboard or mouse. Remove it in virt-manager first."
+    change_device attach "<input type='evdev'><source dev='$keyboard' grab='all' grabToggle='ctrl-ctrl' repeat='on'/></input>"
+    change_device attach "<input type='evdev'><source dev='$mouse'/></input>"
+    ok "press both Ctrl keys together to switch between Linux and $VM"
+}
+
+cmd_create_vm() {
+    local name="" iso="" disk=100 memory cpus
+    while (( $# )); do
+        case $1 in
+            --disk) disk=${2:?--disk needs a size in GB}; shift ;;
+            *) if [[ -z $name ]]; then name=$1; else iso=$1; fi ;;
+        esac
+        shift
+    done
+    [[ -n $name && -n $iso ]] || die "usage: gpu-passthrough create-vm <name> <windows.iso> [--disk GB]"
+    require_root
+    [[ -r $iso ]] || die "cannot read $iso"
+    memory=$(awk '/^MemTotal/ {print int($2 / 1024 / 2)}' "$PROC/meminfo")
+    cpus=$(( $(nproc) / 2 ))
+    (( cpus >= 1 )) || cpus=1
+    virt-install --connect qemu:///system --name "$name" --memory "$memory" --vcpus "$cpus" \
+        --cpu host-passthrough --machine q35 --boot uefi --tpm backend.type=emulator,model=tpm-crb \
+        --osinfo detect=on,require=off --cdrom "$(readlink -f "$iso")" \
+        --disk "size=$disk,bus=sata" --network network=default,model=e1000e \
+        --graphics spice --noautoconsole
+    printf '\nInstall Windows from virt-manager, shut the VM down, then run: sudo gpu-passthrough attach %s\n' "$name"
+}
+
+# --- status and uninstall -------------------------------------------------------------------
+
+cmd_status() {
+    local fn driver bad=0 list
+    require_config
+    printf 'Card %s, mode %s\n' "$GPU" "$MODE"
+    check() { if "${@:2}"; then ok "$1"; else warn "$1: NO"; bad=1; fi; }
+    check "card present" test -e "$PCI/$GPU"
+    check "IOMMU active" iommu_ready
+    check "libvirt hook installed" test -x "$HOOK"
+    list=$(group_conflicts "$GPU")
+    check "card alone in its IOMMU group" test -z "$list"
+    for fn in $(slot_functions "$GPU"); do
+        driver=$(pci_driver "$fn")
+        if [[ $MODE == reserved ]]; then
+            check "$fn reserved for VMs (driver: ${driver:-none})" test "$driver" = vfio-pci
+        else
+            info "$fn uses the driver ${driver:-none}"
+        fi
+    done
+    show_warnings
+    if [[ -e $RUN_DIR/vm ]]; then info "in use by the VM $(cat "$RUN_DIR/vm")"; fi
+    (( bad == 0 )) || die "something is missing. Details of VM starts are in $LOG_FILE"
+    printf 'Everything is ready.\n'
+}
+
+cmd_uninstall() {
+    require_root
+    [[ ${1:-} == --yes ]] && ASSUME_YES=yes
+    if [[ -e $RUN_DIR/vm ]]; then die "stop the VM $(cat "$RUN_DIR/vm") first."; fi
+    confirm "Undo the changes made by setup?" || die "nothing was changed."
+    remove_kernel_args
+    unreserve_gpu
+    rm -f "$HOOK" "$UNIT" "$COMMAND" "$CONF"
+    rm -rf "${PREFIX:?}"
+    systemctl daemon-reload
+    printf '\nDone. Reboot to give the card back to Linux.\n'
+    info "VMs that still have the card: remove it in virt-manager, or they will not start."
+    if [[ -d $STATE_DIR ]]; then info "copies of the files that were changed are kept in $STATE_DIR"; fi
+}
+
+main() {
+    local command=${1:-help}
+    shift || true
+    case $command in
+        setup) cmd_setup "$@" ;;
+        create-vm) cmd_create_vm "$@" ;;
+        attach) cmd_attach "$@" ;;
+        detach) cmd_detach "$@" ;;
+        input) cmd_input "$@" ;;
+        status) cmd_status ;;
+        uninstall) cmd_uninstall "$@" ;;
+        help|-h|--help) usage ;;
+        *) usage; die "unknown command: $command" ;;
+    esac
+}
+
+# The tests load this file without running it.
+if [[ ${BASH_SOURCE[0]} == "$0" ]]; then main "$@"; exit; fi
