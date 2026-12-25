@@ -1,0 +1,5 @@
+[Unit]
+Description=Keep the PC awake while a VM uses the GPU
+
+[Service]
+ExecStart=/usr/bin/systemd-inhibit --what=sleep --who=gpu-passthrough --why="A VM uses the GPU" --mode=block sleep infinity
