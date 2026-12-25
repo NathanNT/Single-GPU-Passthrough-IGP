@@ -9,7 +9,9 @@ MODPROBE_CONF="$ROOT/etc/modprobe.d/gpu-passthrough.conf"
 MKINITCPIO_CONF="$ROOT/etc/mkinitcpio.conf.d/gpu-passthrough.conf"
 DRACUT_CONF="$ROOT/etc/dracut.conf.d/90-gpu-passthrough.conf"
 INITRAMFS_HOOK="$ROOT/etc/initramfs-tools/hooks/gpu-passthrough"
-ARGS_FILE="$STATE_DIR/kernel-args"   # line 1: bootloader, line 2: arguments we added
+ARGS_FILE="$STATE_DIR/kernel-args"   # bootloader and requested arguments, narrowed down per file below
+ARG_RECORDS="$STATE_DIR/kernel-files"
+INITRAMFS_PENDING="$STATE_DIR/initramfs-pending"
 
 # --- Packages and libvirt -------------------------------------------------------------------
 
@@ -74,86 +76,163 @@ detect_bootloader() {
 }
 
 loader_entries() {
-    local dir
+    local dir file found=no
     for dir in "$ROOT/boot" "$ROOT/efi" "$ROOT/boot/efi"; do
-        compgen -G "$dir/loader/entries/*.conf" && return 0
+        for file in "$dir"/loader/entries/*.conf; do
+            [[ -f $file ]] || continue
+            grep -q '^linux[[:space:]]' "$file" || continue
+            printf '%s\n' "$file"
+            found=yes
+        done
+        [[ $found == yes ]] && break
     done
     return 0
 }
 
-# edit_words add|remove "current words" word... -> prints the new list
-edit_words() {
-    local action=$1 word
+# Merge two lists of kernel arguments without taking ownership twice.
+merge_args() {
+    local word
     local -a words
-    read -ra words <<<"$2"
-    shift 2
-    if [[ $action == add ]]; then
-        for word in "$@"; do
-            [[ " ${words[*]} " == *" $word "* ]] || words+=("$word")
-        done
-    else
-        local -a kept=()
-        for word in "${words[@]}"; do
-            [[ " $* " == *" $word "* ]] || kept+=("$word")
-        done
-        words=("${kept[@]}")
-    fi
+    read -ra words <<<"$1"
+    shift
+    for word in "$@"; do
+        [[ " ${words[*]} " == *" $word "* ]] || words+=("$word")
+    done
     printf '%s\n' "${words[*]}"
 }
 
-# Rewrite a file from stdin while keeping its owner and permissions, after saving a copy.
-# stdin is read to the end before writing, so it may come from the same file.
+# /proc/cmdline describes the current boot, not necessarily the next one.
+# Record ownership per file before writing, so even a failed regeneration
+# can be undone without removing options the user had already configured.
+tracked_words() {
+    local file=$1 action=$2 value=$3 prior=$4 word record owned="" backup
+    local -a changes=() existing=()
+    shift 4
+    record="$ARG_RECORDS/${file#"$ROOT"/}"
+    backup="$STATE_DIR/backup/${file#"$ROOT"/}"
+    if [[ -f $record ]]; then owned=$(<"$record"); fi
+    if [[ $action == add ]]; then
+        mkdir -p "${record%/*}" || return 1
+        read -ra existing <<<"$prior $value"
+        for word in "$@"; do
+            [[ " ${existing[*]} " == *" $word "* ]] || changes+=("$word")
+        done
+        merge_args "$owned" "${changes[@]}" >"$record" || return 1
+    else
+        for word in "$@"; do
+            if [[ " $owned " == *" $word "* ]]; then
+                changes+=("$word")
+            elif [[ ! -f $record && -f $backup ]] && ! grep -qwF -- "$word" "$backup"; then
+                # Upgrade from a version that only saved the original files.
+                changes+=("$word")
+            fi
+        done
+    fi
+    # Keep spacing (including within quoted values) outside the edited arguments.
+    for word in "${changes[@]}"; do
+        if [[ $action == add ]]; then
+            value+="${value:+ }$word"
+        elif [[ $value == "$word" ]]; then
+            value=""
+        elif [[ $value == "$word "* ]]; then
+            value=${value#"$word "}
+        else
+            value="${value} "
+            value=${value/" $word "/ }
+            value=${value% }
+        fi
+    done
+    printf '%s\n' "$value"
+}
+
+# Keep the file's owner and permissions and save a copy before the first edit.
 replace_file() {
-    local content backup
-    content=$(cat)
+    local backup
     backup="$STATE_DIR/backup/${1#"$ROOT"/}"
     if [[ ! -e $backup ]]; then
         mkdir -p "${backup%/*}"
         cp -p "$1" "$backup"
     fi
-    printf '%s\n' "$content" >"$1"
+    printf '%s' "$2" >"$1"
 }
 
-# shellcheck disable=SC2094 # see replace_file
 edit_grub() {
-    local action=$1 var=GRUB_CMDLINE_LINUX_DEFAULT file="$ROOT/etc/default/grub" line value quote rest
+    local action=$1 var=GRUB_CMDLINE_LINUX_DEFAULT file="$ROOT/etc/default/grub" line value quote rest content=""
+    local created="$ARG_RECORDS/grub-created" last=-1 i
+    local double='^"(([^"\\]|\\.)*)"([[:space:]]*(#.*)?)$'
+    local single="^'([^']*)'([[:space:]]*(#.*)?)$"
+    local plain='^([[:alnum:]_.,=:/+-]*)([[:space:]]+(#.*)?)?$'
+    local -a lines
     shift
-    while IFS= read -r line || [[ -n $line ]]; do
-        if [[ $line == "$var="* ]]; then
+    mapfile -t lines <"$file"
+    # Only the last assignment takes effect. Never parse quotes in a comment
+    # as part of the command line, or evaluate the file as shell code.
+    for i in "${!lines[@]}"; do
+        if [[ ${lines[i]} == "$var="* ]]; then last=$i; fi
+    done
+    for i in "${!lines[@]}"; do
+        line=${lines[i]}
+        if (( i == last )); then
             value=${line#"$var="}
             quote=${value:0:1}
-            rest=""
-            if [[ $quote == [\"\'] ]]; then
-                value=${value:1}
-                rest=${value##*"$quote"}
-                value=${value%"$quote"*}
-            else
+            if [[ $value =~ $double ]]; then
+                rest=${BASH_REMATCH[3]}
+            elif [[ $value =~ $single ]]; then
+                rest=${BASH_REMATCH[2]}
+            elif [[ $value =~ $plain ]]; then
+                rest=${BASH_REMATCH[2]}
                 quote='"'
+            else
+                die "cannot safely edit $var in $file. Check the GRUB configuration."
             fi
-            line="$var=$quote$(edit_words "$action" "$value" "$@")$quote$rest"
+            value=$(tracked_words "$file" "$action" "${BASH_REMATCH[1]}" "" "$@")
+            if [[ $action == remove && -z $value && -f $created ]]; then continue; fi
+            line="$var=$quote$value$quote$rest"
         fi
-        printf '%s\n' "$line"
-    done <"$file" | replace_file "$file"
-    if [[ $action == add ]] && ! grep -q "^$var=" "$file"; then
-        printf '%s="%s"\n' "$var" "$*" >>"$file"
+        content+="$line"$'\n'
+    done
+    if [[ $action == add && $last == -1 ]]; then
+        value=$(tracked_words "$file" add "" "" "$@")
+        : >"$created"
+        content+="$var=\"$value\""$'\n'
     fi
+    replace_file "$file" "$content"
 }
 
-# shellcheck disable=SC2094 # see replace_file
 edit_loader_entry() {
-    local action=$1 file=$2 line
+    local action=$1 file=$2 line value="" prior="" content="" last=-1 i
+    local created="$ARG_RECORDS/${2#"$ROOT"/}.created"
+    local -a lines
     shift 2
     grep -q '^linux[[:space:]]' "$file" || return 0
-    while IFS= read -r line || [[ -n $line ]]; do
-        if [[ $line =~ ^options[[:space:]]+(.*)$ ]]; then
-            line="options $(edit_words "$action" "${BASH_REMATCH[1]}" "$@")"
+    mapfile -t lines <"$file"
+    # Multiple options lines are cumulative. Append once, on the last line.
+    for i in "${!lines[@]}"; do
+        if [[ ${lines[i]} =~ ^options([[:space:]]+(.*))?$ ]]; then
+            prior+=" $value"
+            value=${BASH_REMATCH[2]}
+            last=$i
         fi
-        printf '%s\n' "$line"
-    done <"$file" | replace_file "$file"
+    done
+    for i in "${!lines[@]}"; do
+        line=${lines[i]}
+        if (( i == last )); then
+            value=$(tracked_words "$file" "$action" "$value" "$prior" "$@")
+            if [[ $action == remove && -z $value && -f $created ]]; then continue; fi
+            line="options $value"
+        fi
+        content+="$line"$'\n'
+    done
+    if [[ $action == add && $last == -1 ]]; then
+        value=$(tracked_words "$file" add "" "" "$@")
+        : >"$created"
+        content+="options $value"$'\n'
+    fi
+    replace_file "$file" "$content"
 }
 
 apply_kernel_args() {
-    local bootloader=$1 action=$2 file
+    local bootloader=$1 action=$2 file value
     shift 2
     case $bootloader in
         kernelstub)
@@ -172,7 +251,9 @@ apply_kernel_args() {
             fi ;;
         kernel-cmdline)
             file="$ROOT/etc/kernel/cmdline"
-            edit_words "$action" "$(tr '\n' ' ' <"$file")" "$@" | replace_file "$file"
+            value=$(<"$file")
+            value=$(tracked_words "$file" "$action" "${value//$'\n'/ }" "" "$@")
+            replace_file "$file" "$value"$'\n'
             if have reinstall-kernels; then reinstall-kernels
             elif have mkinitcpio; then mkinitcpio -P
             else kernel-install add-all
@@ -187,26 +268,44 @@ apply_kernel_args() {
 add_kernel_args() {
     local bootloader arg
     local -a new=() all=()
+    bootloader=$(detect_bootloader)
     for arg in "$@"; do
-        grep -qwF -- "$arg" "$PROC/cmdline" || new+=("$arg")
+        # File-backed loaders can be checked directly. The running kernel
+        # may still have the reservation removed earlier in this boot.
+        case $bootloader in
+            grub|systemd-boot|kernel-cmdline) new+=("$arg") ;;
+            *) grep -qwF -- "$arg" "$PROC/cmdline" || new+=("$arg") ;;
+        esac
     done
     (( ${#new[@]} )) || return 0
-    bootloader=$(detect_bootloader)
     [[ $bootloader == unknown ]] &&
         die "unknown bootloader. Add these kernel arguments yourself, then run setup again: ${new[*]}"
-    apply_kernel_args "$bootloader" add "${new[@]}"
     mkdir -p "$STATE_DIR"
     [[ -e $ARGS_FILE ]] && read -ra all < <(sed -n 2p "$ARGS_FILE")
-    printf '%s\n%s\n' "$bootloader" "$(edit_words add "${all[*]}" "${new[@]}")" >"$ARGS_FILE"
+    printf '%s\n%s\n' "$bootloader" "$(merge_args "${all[*]}" "${new[@]}")" >"$ARGS_FILE"
+    apply_kernel_args "$bootloader" add "${new[@]}"
 }
 
 remove_kernel_args() {
-    local bootloader
-    local -a args
+    local bootloader arg
+    local -a args remove=() keep=()
     [[ -e $ARGS_FILE ]] || return 0
     { read -r bootloader; read -ra args; } <"$ARGS_FILE"
-    if (( ${#args[@]} )); then apply_kernel_args "$bootloader" remove "${args[@]}"; fi
-    rm -f "$ARGS_FILE"
+    for arg in "${args[@]}"; do
+        if [[ ${1:-all} == vfio && $arg != vfio-pci.ids=* ]]; then
+            keep+=("$arg")
+        else
+            remove+=("$arg")
+        fi
+    done
+    (( ${#remove[@]} )) || return 0
+    apply_kernel_args "$bootloader" remove "${remove[@]}"
+    if (( ${#keep[@]} )); then
+        printf '%s\n%s\n' "$bootloader" "${keep[*]}" >"$ARGS_FILE"
+    else
+        rm -f "$ARGS_FILE"
+        rm -rf "${ARG_RECORDS:?}"
+    fi
 }
 
 # --- Reserving the card at boot -------------------------------------------------------------
@@ -227,19 +326,34 @@ detect_initramfs() {
 }
 
 rebuild_initramfs() {
+    mkdir -p "$STATE_DIR"
+    : >"$INITRAMFS_PENDING"
     case $(detect_initramfs) in
         mkinitcpio) mkinitcpio -P ;;
         initramfs-tools) update-initramfs -u -k all ;;
         dracut) dracut --regenerate-all --force ;;
+        *) die "unknown initramfs tool. Restore the tool and retry." ;;
     esac
+    rm -f "$INITRAMFS_PENDING"
 }
 
 reserve_gpu() {
-    local driver
+    local driver arg ids
+    local -a previous
+    ids=$(vfio_ids)
+    if [[ -e $ARGS_FILE ]]; then
+        read -ra previous < <(sed -n 2p "$ARGS_FILE")
+        for arg in "${previous[@]}"; do
+            if [[ $arg == vfio-pci.ids=* && $arg != "vfio-pci.ids=$ids" ]]; then
+                remove_kernel_args vfio
+                break
+            fi
+        done
+    fi
     mkdir -p "${MODPROBE_CONF%/*}"
     {
         echo "# Written by gpu-passthrough"
-        echo "options vfio-pci ids=$(vfio_ids)"
+        echo "options vfio-pci ids=$ids"
         # vfio-pci must claim the card before the drivers that would normally use it.
         for driver in amdgpu radeon nouveau nvidia nvidia_drm nvidiafb xe snd_hda_intel xhci_pci i2c_nvidia_gpu; do
             echo "softdep $driver pre: vfio-pci"
@@ -267,12 +381,15 @@ HOOK
             chmod 755 "$INITRAMFS_HOOK" ;;
     esac
     # Module options are ignored when vfio-pci is part of the kernel itself.
-    if vfio_builtin; then add_kernel_args "vfio-pci.ids=$(vfio_ids)"; fi
+    if vfio_builtin; then add_kernel_args "vfio-pci.ids=$ids"; fi
     rebuild_initramfs
 }
 
 unreserve_gpu() {
-    [[ -e $MODPROBE_CONF ]] || return 0
+    remove_kernel_args vfio
+    [[ -e $MODPROBE_CONF || -e $INITRAMFS_PENDING ]] || return 0
+    mkdir -p "$STATE_DIR"
+    : >"$INITRAMFS_PENDING"
     rm -f "$MODPROBE_CONF" "$MKINITCPIO_CONF" "$DRACUT_CONF" "$INITRAMFS_HOOK"
     rebuild_initramfs
 }
@@ -281,7 +398,8 @@ unreserve_gpu() {
 
 save_config() {
     mkdir -p "${CONF%/*}"
-    printf '# Written by "gpu-passthrough setup"\nGPU=%q\nMODE=%q\n' "$GPU" "$MODE" >"$CONF"
+    printf '# Written by "gpu-passthrough setup"\nGPU=%q\nMODE=%q\nGPU_SIGNATURE=%q\n' \
+        "$GPU" "$MODE" "$GPU_SIGNATURE" >"$CONF"
 }
 
 install_files() {

@@ -19,6 +19,7 @@ have() { command -v "$1" >/dev/null 2>&1; }
 
 # Values read from (and written to) $CONF.
 GPU=""   # PCI address of the GPU given to the VM, e.g. 0000:03:00.0
+GPU_SIGNATURE=""
 MODE=""  # reserved | shared
 
 load_config() {
@@ -92,7 +93,49 @@ host_gpus() {
 
 has_monitor() { grep -qsx connected "$PCI/$1"/drm/card*/card*-*/status; }
 
-iommu_ready() { compgen -G "$SYS/kernel/iommu_groups/*" >/dev/null; }
+host_display_ready() {
+    local gpu driver
+    for gpu in $(host_gpus "$GPU"); do
+        driver=$(pci_driver "$gpu")
+        [[ -n $driver && $driver != vfio-pci ]] && has_monitor "$gpu" && return 0
+    done
+    return 1
+}
+
+# PCI addresses can be reused. Remember the type and IDs of every function
+# that setup selected, including audio and any on-card USB controllers.
+card_signature() {
+    local fn id class
+    local -a parts=()
+    for fn in $(slot_functions "$1"); do
+        id=$(pci_id "$fn")
+        class=$(pci_attr "$fn" class)
+        [[ $id =~ ^[[:xdigit:]]{4}:[[:xdigit:]]{4}$ && -n $class ]] || return 1
+        parts+=("${fn##*.}:$id:$class")
+    done
+    (( ${#parts[@]} )) || return 1
+    printf '%s\n' "${parts[*]}"
+}
+
+check_card() {
+    local current
+    if ! is_gpu "$GPU" || is_integrated "$GPU" || ! current=$(card_signature "$GPU") ||
+       [[ $current != "$GPU_SIGNATURE" ]]; then
+        printf 'Cannot verify the card at %s. Check the hardware, then run setup --gpu ADDRESS.\n' "$GPU"
+        return 1
+    fi
+}
+
+shared_drivers_ready() {
+    local fn
+    [[ -n $(pci_driver "$GPU") ]] || return 1
+    for fn in $(slot_functions "$GPU"); do
+        [[ $(pci_driver "$fn") != vfio-pci ]] || return 1
+    done
+}
+
+# System-wide check for the first setup step, before the IOMMU is enabled.
+iommu_active() { compgen -G "$SYS/kernel/iommu_groups/*" >/dev/null; }
 
 # Devices that share an IOMMU group with the GPU without being part of the card.
 # PCI bridges are fine, anything else would have to follow the GPU into the VM.
@@ -107,6 +150,27 @@ group_conflicts() {
             printf '%s\n' "$other"
         done
     done | sort -u
+}
+
+# A group elsewhere on the host says nothing about this card. Each function
+# must appear in its own group's device list, even if the groups differ.
+check_iommu_groups() {
+    local fn conflicts
+    if [[ ! -e $PCI/$1 ]]; then
+        printf '%s is missing.\n' "$1"
+        return 1
+    fi
+    for fn in $(slot_functions "$1"); do
+        if [[ ! -e $PCI/$fn/iommu_group/devices/$fn ]]; then
+            printf '%s has no IOMMU group. Check VT-d or IOMMU in the BIOS.\n' "$fn"
+            return 1
+        fi
+    done
+    conflicts=$(group_conflicts "$1")
+    if [[ -n $conflicts ]]; then
+        printf 'the card shares its IOMMU group with other devices: %s. Try another PCIe slot or a BIOS update.\n' "${conflicts//$'\n'/ }"
+        return 1
+    fi
 }
 
 # Devices outside the card that carry one of its vendor:device IDs.

@@ -24,6 +24,7 @@ Usage: sudo gpu-passthrough <command>
   detach      Take the GPU back:        detach [vm]
   input       Share keyboard and mouse: input [vm]   (both Ctrl keys switch sides)
   status      Check that everything is ready
+  recover     Retry restoring the drivers or desktop after a failed handover
   uninstall   Undo what setup did (packages and VMs are kept)
 
 Options for setup:
@@ -88,7 +89,7 @@ show_plan() {
     [[ -n $(host_gpus "$GPU") ]] || info "nothing: the screen is black for Linux while the VM runs"
     printf 'Changes\n'
     [[ $INSTALL_PACKAGES == yes ]] && info "install QEMU, libvirt and virt-manager"
-    if ! iommu_ready; then
+    if ! iommu_active; then
         info "turn on the IOMMU, then ask you to reboot and run setup again"
         return 0
     fi
@@ -114,7 +115,7 @@ show_warnings() {
 }
 
 check_host() {
-    local list
+    local list problem
     grep -qE '^flags.* (vmx|svm)( |$)' "$PROC/cpuinfo" ||
         die "CPU virtualization is off. Enable VT-x or SVM in the BIOS."
     if [[ $MODE == reserved ]]; then
@@ -124,8 +125,12 @@ check_host() {
         [[ -z $list ]] ||
             die "another device has the same ID and would be reserved too: $(tr '\n' ' ' <<<"$list"). Use --mode shared."
         [[ $(detect_initramfs) != unknown ]] || die "unknown initramfs tool. Use --mode shared."
+        if vfio_builtin && [[ $(detect_bootloader) == unknown ]] &&
+           ! grep -qwF "vfio-pci.ids=$(vfio_ids)" "$PROC/cmdline"; then
+            die "unknown bootloader. Cannot configure built-in vfio-pci automatically."
+        fi
     fi
-    if ! iommu_ready; then
+    if ! iommu_active; then
         # Intel needs a kernel argument. AMD turns it on by itself when the BIOS allows it.
         if [[ $(cpu_vendor) != GenuineIntel ]] || grep -qwF intel_iommu=on "$PROC/cmdline"; then
             die "the IOMMU is off. Enable VT-d (Intel) or IOMMU (AMD) in the BIOS, then run setup again."
@@ -134,13 +139,11 @@ check_host() {
             die "unknown bootloader. Add these kernel arguments yourself, reboot, then run setup again: ${IOMMU_ARGS[*]}"
         return 0
     fi
-    list=$(group_conflicts "$GPU")
-    [[ -z $list ]] ||
-        die "the card shares its IOMMU group with other devices: $(tr '\n' ' ' <<<"$list"). Try another PCIe slot or a BIOS update."
+    problem=$(check_iommu_groups "$GPU") || die "$problem"
 }
 
 cmd_setup() {
-    local wanted_gpu="" wanted_mode="" dry_run=no
+    local wanted_gpu="" wanted_mode="" dry_run=no problem
     INSTALL_PACKAGES=yes
     while (( $# )); do
         case $1 in
@@ -157,22 +160,31 @@ cmd_setup() {
     [[ $wanted_mode == @(|reserved|shared) ]] || die "--mode is either reserved or shared."
 
     load_config || true
-    if [[ -e $RUN_DIR/vm ]]; then die "stop the VM $(cat "$RUN_DIR/vm") first."; fi
+    require_idle
+    if [[ -z $wanted_gpu && -n $GPU_SIGNATURE ]]; then
+        problem=$(check_card) || die "$problem"
+    fi
     [[ -z $wanted_gpu ]] || GPU=$wanted_gpu
     choose_gpu
+    GPU_SIGNATURE=$(card_signature "$GPU") || die "cannot read the PCI IDs of $GPU."
     MODE=${wanted_mode:-${MODE:-reserved}}
 
     check_host
     show_plan
     show_warnings
+    if [[ $MODE == reserved ]] && ! host_display_ready; then
+        die "Linux needs another GPU with a display driver and a connected monitor. Check the motherboard display output."
+    fi
     [[ $dry_run == no ]] || return 0
     printf '\n'
     confirm "Continue?" || die "nothing was changed."
 
+    begin_host_change
     if [[ $INSTALL_PACKAGES == yes ]]; then install_packages; fi
+    problem=$(check_card) || die "$problem"
     save_config
     install_files
-    if ! iommu_ready; then
+    if ! iommu_active; then
         add_kernel_args "${IOMMU_ARGS[@]}"
         printf '\nReboot, then run: sudo gpu-passthrough setup\n'
         return 0
@@ -185,13 +197,31 @@ cmd_setup() {
         printf '\nReboot, then run: sudo gpu-passthrough status\n'
     else
         unreserve_gpu
-        printf '\nReady. Next: sudo gpu-passthrough attach\n'
+        if shared_drivers_ready; then
+            printf '\nReady. Next: sudo gpu-passthrough attach\n'
+        else
+            printf '\nReboot to load the host drivers, then run: sudo gpu-passthrough status\n'
+        fi
     fi
 }
 
 # --- VMs ------------------------------------------------------------------------------------
 
 require_config() { load_config || die "run 'sudo gpu-passthrough setup' first."; }
+
+require_idle() {
+    if [[ -e $RUN_DIR/vm ]]; then die "stop the VM $(cat "$RUN_DIR/vm") first."; fi
+    if recovery_pending; then die "run 'sudo gpu-passthrough recover' first."; fi
+}
+
+# The VM may have started while the prompt was open. Recheck under the
+# same directory lock as the hook and keep it until this command exits.
+begin_host_change() {
+    mkdir -p "$RUN_DIR"
+    exec 8<"$RUN_DIR"
+    flock -n 8 || die "another GPU operation is in progress. Try again later."
+    require_idle
+}
 
 # Sets VM from the argument, or asks.
 choose_vm() {
@@ -206,8 +236,6 @@ choose_vm() {
     VM=$(choose "Which VM?" "${vms[@]}") || exit 1
 }
 
-has_device() { "${VIRSH[@]}" dumpxml --inactive "$VM" | grep -F "$(libvirt_address "$1")" >/dev/null; }
-
 hostdev_xml() {
     printf "<hostdev mode='subsystem' type='pci' managed='no'><source>%s</source></hostdev>\n" "$(libvirt_address "$1")"
 }
@@ -215,35 +243,71 @@ hostdev_xml() {
 # change_device attach|detach "xml"
 change_device() {
     local file status=0
-    file=$(mktemp)
-    printf '%s\n' "$2" >"$file"
+    file=$(mktemp) || return 1
+    printf '%s\n' "$2" >"$file" || { rm -f "$file"; return 1; }
     "${VIRSH[@]}" "$1-device" "$VM" "$file" --config >/dev/null || status=$?
     rm -f "$file"
     return "$status"
 }
 
-cmd_attach() {
-    local fn
-    require_root; require_config; choose_vm "${1:-}"
-    for fn in $(slot_functions "$GPU"); do
-        has_device "$fn" || change_device attach "$(hostdev_xml "$fn")"
-        ok "$fn is given to $VM"
+# Undo only changes made by this invocation, in reverse order.
+change_devices() {
+    local action=$1 undo=detach xml i
+    local -a changed=()
+    shift
+    [[ $action == detach ]] && undo=attach
+    for xml in "$@"; do
+        if ! change_device "$action" "$xml"; then
+            for ((i=${#changed[@]}-1; i>=0; i--)); do
+                change_device "$undo" "${changed[i]}" ||
+                    warn "could not undo $action on $VM. Check its devices in virt-manager: ${changed[i]}"
+            done
+            die "could not $action all devices for $VM."
+        fi
+        changed+=("$xml")
     done
+}
+
+change_card() {
+    local action=$1 fn problem xml part
+    local -a changes=() signature
+    require_root; require_config
+    if [[ $action == attach ]]; then
+        problem=$(check_card) || die "$problem"
+        problem=$(check_iommu_groups "$GPU") || die "$problem"
+    fi
+    # Detaching changes only the inactive XML. It must still be possible
+    # after a card disappeared or its address was reassigned.
+    [[ -n $GPU_SIGNATURE ]] || die "missing saved PCI IDs. Check the VM in virt-manager."
+    read -ra signature <<<"$GPU_SIGNATURE"
+    choose_vm "${2:-}"
+    xml=$("${VIRSH[@]}" dumpxml --inactive "$VM") || die "cannot read the configuration of $VM."
+    for part in "${signature[@]}"; do
+        fn="${GPU%.*}.${part%%:*}"
+        if [[ $xml == *"$(libvirt_address "$fn")"* ]]; then
+            [[ $action == attach ]] && continue
+        else
+            [[ $action == detach ]] && continue
+        fi
+        changes+=("$(hostdev_xml "$fn")")
+    done
+    change_devices "$action" "${changes[@]}"
+}
+
+cmd_attach() {
+    change_card attach "$@"
+    ok "$GPU and its functions are given to $VM"
     printf '\nThis applies the next time %s starts.\n' "$VM"
     [[ $MODE == reserved ]] || warn "starting $VM closes your desktop session. Save your work first."
 }
 
 cmd_detach() {
-    local fn
-    require_root; require_config; choose_vm "${1:-}"
-    for fn in $(slot_functions "$GPU"); do
-        if has_device "$fn"; then change_device detach "$(hostdev_xml "$fn")"; fi
-        ok "$fn is no longer given to $VM"
-    done
+    change_card detach "$@"
+    ok "$GPU and its functions are no longer given to $VM"
 }
 
 cmd_input() {
-    local keyboard mouse
+    local keyboard mouse xml
     local -a found
     require_root; choose_vm "${1:-}"
     mapfile -t found < <(compgen -G "$ROOT/dev/input/by-id/*-event-kbd")
@@ -252,10 +316,12 @@ cmd_input() {
     mapfile -t found < <(compgen -G "$ROOT/dev/input/by-id/*-event-mouse")
     (( ${#found[@]} )) || die "no USB mouse found."
     mouse=$(choose "Which mouse?" "${found[@]}") || exit 1
-    "${VIRSH[@]}" dumpxml --inactive "$VM" | grep -F "type='evdev'" >/dev/null &&
+    xml=$("${VIRSH[@]}" dumpxml --inactive "$VM") || die "cannot read the configuration of $VM."
+    [[ $xml == *"type='evdev'"* ]] &&
         die "$VM already shares a keyboard or mouse. Remove it in virt-manager first."
-    change_device attach "<input type='evdev'><source dev='$keyboard' grab='all' grabToggle='ctrl-ctrl' repeat='on'/></input>"
-    change_device attach "<input type='evdev'><source dev='$mouse'/></input>"
+    change_devices attach \
+        "<input type='evdev'><source dev='$keyboard' grab='all' grabToggle='ctrl-ctrl' repeat='on'/></input>" \
+        "<input type='evdev'><source dev='$mouse'/></input>"
     ok "press both Ctrl keys together to switch between Linux and $VM"
 }
 
@@ -264,13 +330,17 @@ cmd_create_vm() {
     while (( $# )); do
         case $1 in
             --disk) disk=${2:?--disk needs a size in GB}; shift ;;
-            *) if [[ -z $name ]]; then name=$1; else iso=$1; fi ;;
+            -*) die "unknown option: $1" ;;
+            *) if [[ -z $name ]]; then name=$1
+               elif [[ -z $iso ]]; then iso=$1
+               else die "unexpected argument: $1"; fi ;;
         esac
         shift
     done
     [[ -n $name && -n $iso ]] || die "usage: gpu-passthrough create-vm <name> <windows.iso> [--disk GB]"
     require_root
-    [[ -r $iso ]] || die "cannot read $iso"
+    [[ $disk =~ ^[1-9][0-9]*$ ]] || die "--disk must be a positive number of GB."
+    [[ -f $iso && -r $iso ]] || die "cannot read ISO file $iso"
     memory=$(awk '/^MemTotal/ {print int($2 / 1024 / 2)}' "$PROC/meminfo")
     cpus=$(( $(nproc) / 2 ))
     (( cpus >= 1 )) || cpus=1
@@ -285,15 +355,20 @@ cmd_create_vm() {
 # --- status and uninstall -------------------------------------------------------------------
 
 cmd_status() {
-    local fn driver bad=0 list
+    local fn driver bad=0 problem
     require_config
     printf 'Card %s, mode %s\n' "$GPU" "$MODE"
     check() { if "${@:2}"; then ok "$1"; else warn "$1: NO"; bad=1; fi; }
-    check "card present" test -e "$PCI/$GPU"
-    check "IOMMU active" iommu_ready
+    problem=$(check_card) || die "$problem"
+    ok "card and PCI functions match setup"
+    check "IOMMU active" iommu_active
     check "libvirt hook installed" test -x "$HOOK"
-    list=$(group_conflicts "$GPU")
-    check "card alone in its IOMMU group" test -z "$list"
+    if problem=$(check_iommu_groups "$GPU"); then
+        ok "all card functions have isolated IOMMU groups"
+    else
+        warn "$problem"
+        bad=1
+    fi
     for fn in $(slot_functions "$GPU"); do
         driver=$(pci_driver "$fn")
         if [[ $MODE == reserved ]]; then
@@ -303,16 +378,40 @@ cmd_status() {
         fi
     done
     show_warnings
-    if [[ -e $RUN_DIR/vm ]]; then info "in use by the VM $(cat "$RUN_DIR/vm")"; fi
+    if [[ $MODE == reserved ]]; then check "Linux display ready" host_display_ready; fi
+    if [[ -e $RUN_DIR/vm ]]; then
+        info "in use by the VM $(cat "$RUN_DIR/vm")"
+        if [[ -e $RUN_DIR/desktop && -n $(host_gpus "$GPU") ]]; then
+            die "the desktop has not restarted. Check $LOG_FILE."
+        fi
+    elif recovery_pending; then
+        die "restoration incomplete. Run 'sudo gpu-passthrough recover'."
+    elif [[ $MODE == shared ]] && ! shared_drivers_ready; then
+        die "the host GPU driver is not ready. Reboot after switching from reserved, then check the drivers."
+    fi
+    if [[ -e $INITRAMFS_PENDING ]]; then die "initramfs rebuild incomplete. Retry setup or uninstall."; fi
     (( bad == 0 )) || die "something is missing. Details of VM starts are in $LOG_FILE"
     printf 'Everything is ready.\n'
+}
+
+cmd_recover() {
+    require_root; require_config
+    with_gpu_lock recover_host
+}
+
+recover_host() {
+    if [[ -e $RUN_DIR/vm ]]; then die "stop the VM $(cat "$RUN_DIR/vm") first."; fi
+    if ! recovery_pending; then info "nothing to recover."; return 0; fi
+    give_gpu_back || die "recovery failed. Check $LOG_FILE before retrying."
+    ok "restored the host drivers and desktop"
 }
 
 cmd_uninstall() {
     require_root
     [[ ${1:-} == --yes ]] && ASSUME_YES=yes
-    if [[ -e $RUN_DIR/vm ]]; then die "stop the VM $(cat "$RUN_DIR/vm") first."; fi
+    require_idle
     confirm "Undo the changes made by setup?" || die "nothing was changed."
+    begin_host_change
     remove_kernel_args
     unreserve_gpu
     rm -f "$HOOK" "$UNIT" "$COMMAND" "$CONF"
@@ -333,6 +432,7 @@ main() {
         detach) cmd_detach "$@" ;;
         input) cmd_input "$@" ;;
         status) cmd_status ;;
+        recover) cmd_recover ;;
         uninstall) cmd_uninstall "$@" ;;
         help|-h|--help) usage ;;
         *) usage; die "unknown command: $command" ;;
